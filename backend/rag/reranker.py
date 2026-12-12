@@ -1,8 +1,24 @@
+import os
+import torch
 from sentence_transformers import CrossEncoder
 
-reranker_model = CrossEncoder(
-    "cross-encoder/ms-marco-MiniLM-L-6-v2"
-)
+RERANKER_THREADS = int(os.getenv("RERANKER_THREADS", min(8, os.cpu_count() or 4)))
+RERANKER_MAX_SEQ_LENGTH = int(os.getenv("RERANKER_MAX_SEQ_LENGTH", 256))
+RERANKER_BATCH_SIZE = int(os.getenv("RERANKER_BATCH_SIZE", 8))
+RERANKER_BACKEND = os.getenv("RERANKER_BACKEND", "torch")
+
+if RERANKER_THREADS > 0:
+    torch.set_num_threads(RERANKER_THREADS)
+
+try:
+    reranker_model = CrossEncoder(
+        "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        backend=RERANKER_BACKEND,
+    )
+except Exception:
+    reranker_model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+reranker_model.max_seq_length = RERANKER_MAX_SEQ_LENGTH
 
 def rerank_documents(
     query,
@@ -19,14 +35,12 @@ def rerank_documents(
             "metadatas": [[]]
         }
 
-    pairs = []
-
-    for doc in docs:
-
-        pairs.append([query, doc])
+    pairs = [[query, doc] for doc in docs]
 
     scores = reranker_model.predict(
-        pairs
+        pairs,
+        batch_size=RERANKER_BATCH_SIZE,
+        show_progress_bar=False,
     )
 
     scored_results = []

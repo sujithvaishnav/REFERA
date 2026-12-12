@@ -34,21 +34,26 @@ def get_groq_client():
 FALLBACK_MODELS = [
     get_config_var("GROQ_MODEL", "qwen/qwen3.8-27b"),
     "qwen/qwen3.8-27b",
-    "groq/compound-mini",
-    "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant"
+    "openai/gpt-oss-120b",
 ]
+_unavailable_models = set()
+
 
 def create_groq_completion(**kwargs):
     """
     Attempts completion with preferred model and gracefully falls back across available Groq models.
+    Caches unavailable (404) models per process to avoid repeated failed round-trips.
     """
     c = get_groq_client()
     last_exception = None
     seen = set()
-    models_to_try = [m for m in FALLBACK_MODELS if m and not (m in seen or seen.add(m))]
+    models_to_try = [
+        m for m in FALLBACK_MODELS
+        if m and m not in _unavailable_models and not (m in seen or seen.add(m))
+    ]
+    if not models_to_try:
+        models_to_try = [m for m in FALLBACK_MODELS if m]
 
     for model_name in models_to_try:
         try:
@@ -59,13 +64,14 @@ def create_groq_completion(**kwargs):
             last_exception = e
             if "model_not_found" in err_str or "does not exist" in err_str or "404" in err_str:
                 logger.warning(f"Groq model {model_name} not available, trying next fallback...")
+                _unavailable_models.add(model_name)
                 continue
             raise e
 
     raise last_exception
 
 def generate_answer(query, retrieved_docs):
-    context = ""
+    context_parts = []
     sources = []
 
     docs = retrieved_docs["documents"][0]
@@ -81,34 +87,25 @@ def generate_answer(query, retrieved_docs):
             "snippet": doc[:300]
         })
 
-        context += f"""
-        Page: {page}
-        Source: {source}
-        {doc}
-        """
+        context_parts.append(f"Page: {page}\nSource: {source}\n{doc}")
 
-    prompt = f"""
-    You are a technical research assistant.
+    context = "\n\n".join(context_parts)
 
-    Answer ONLY using the provided context.
-
-    IMPORTANT RULES:
-    - Preserve exact technical terminology from the context
-    - Do NOT overly paraphrase
-    - Use exact phrases when possible
-    - Include important concepts explicitly
-    - If multiple sources discuss the topic, combine them carefully
-    - Mention page references clearly
-    - If answer is not found, say so
-
-    CONTEXT:
-    {context}
-
-    QUESTION:
-    {query}
-
-    Provide a technically accurate answer.
-    """
+    prompt = (
+        "You are a technical research assistant.\n\n"
+        "Answer ONLY using the provided context.\n\n"
+        "IMPORTANT RULES:\n"
+        "- Preserve exact technical terminology from the context\n"
+        "- Do NOT overly paraphrase\n"
+        "- Use exact phrases when possible\n"
+        "- Include important concepts explicitly\n"
+        "- If multiple sources discuss the topic, combine them carefully\n"
+        "- Mention page references clearly\n"
+        "- If answer is not found, say so\n\n"
+        f"CONTEXT:\n{context}\n\n"
+        f"QUESTION:\n{query}\n\n"
+        "Provide a technically accurate answer."
+    )
 
     completion = create_groq_completion(
         messages=[

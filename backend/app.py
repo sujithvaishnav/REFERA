@@ -11,7 +11,7 @@ from rag.parser import extract_text_from_pdf
 from rag.chunker import chunk_text
 from rag.embeddings import generate_embedding
 from rag.vectordb import store_chunks, delete_document_by_id, get_user_documents, supabase
-from rag.retriever import hybrid_retrieve, build_bm25_index
+from rag.retriever import hybrid_retrieve, build_bm25_index, prepare_query_representations
 from rag.generator import generate_answer
 from rag.reranker import rerank_documents
 from rag.cache import make_answer_cache_key, get_cached_answer, set_cached_answer, get_client
@@ -152,20 +152,10 @@ def ask_question(
     except Exception:
         recent_history = []
 
-    conversation_context = ""
-    for item in recent_history[-5:]:
-        conversation_context += f"\nUser: {item['question']}\nAssistant: {item['answer']}\n"
-
-    enhanced_query = f"""
-    Previous Conversation:
-    {conversation_context}
-
-    Current Question:
-    {query}
-    """
+    queries = prepare_query_representations(query, recent_history, max_turns=5)
 
     # Check cache-aside key
-    cache_key = make_answer_cache_key(query, docs_filter, recent_history)
+    cache_key = make_answer_cache_key(query, docs_filter, recent_history, user_id=effective_user_id)
     cached = get_cached_answer(cache_key)
 
     if cached is not None:
@@ -180,21 +170,21 @@ def ask_question(
 
     # 1. Hybrid Retrieval (Dense pgvector + Sparse BM25 via RRF)
     retrieved_docs = hybrid_retrieve(
-        query=enhanced_query,
+        query=queries["retrieval_query"],
         user_id=effective_user_id,
         selected_docs=docs_filter
     )
 
     # 2. Cross-Encoder Reranker
     retrieved_docs = rerank_documents(
-        query=enhanced_query,
+        query=queries["reranker_query"],
         retrieved_docs=retrieved_docs,
         top_k=5
     )
 
     # 3. LLM Completion Generation
     completion, sources = generate_answer(
-        query=enhanced_query,
+        query=queries["answer_query"],
         retrieved_docs=retrieved_docs
     )
 
