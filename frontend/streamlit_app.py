@@ -15,27 +15,6 @@ backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bac
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-import importlib
-import rag.parser
-import rag.chunker
-import rag.embeddings
-import rag.vectordb
-import rag.retriever
-import rag.generator
-import rag.summarizer
-import rag.reranker
-import rag.cache
-
-importlib.reload(rag.parser)
-importlib.reload(rag.chunker)
-importlib.reload(rag.embeddings)
-importlib.reload(rag.vectordb)
-importlib.reload(rag.retriever)
-importlib.reload(rag.generator)
-importlib.reload(rag.summarizer)
-importlib.reload(rag.reranker)
-importlib.reload(rag.cache)
-
 # Page Configuration
 st.set_page_config(
     page_title="ReferA | AI Research Assistant",
@@ -74,7 +53,7 @@ try:
     from rag.chunker import chunk_text
     from rag.embeddings import generate_embedding
     from rag.vectordb import store_chunks, delete_document_by_id, supabase
-    from rag.retriever import hybrid_retrieve, build_bm25_index
+    from rag.retriever import hybrid_retrieve, build_bm25_index, prepare_query_representations
     from rag.generator import generate_answer
     from rag.reranker import rerank_documents
 except Exception as init_err:
@@ -605,44 +584,34 @@ if user_query:
             response_container = st.empty()
             
             try:
-                # Construct conversation context from previous turns
-                conversation_context = ""
+                # Construct separated query representations from previous turns
                 history_pairs = []
                 for msg in st.session_state.messages[:-1]:
                     if msg["role"] == "user":
                         history_pairs.append({"question": msg["content"], "answer": ""})
                     elif msg["role"] == "assistant" and history_pairs:
                         history_pairs[-1]["answer"] = msg["content"]
-                        
-                for turn in history_pairs[-5:]:
-                    conversation_context += f"\nUser: {turn['question']}\nAssistant: {turn['answer']}\n"
-                    
-                enhanced_query = f"""
-                Previous Conversation:
-                {conversation_context}
 
-                Current Question:
-                {user_query}
-                """
-                
+                queries = prepare_query_representations(user_query, history_pairs, max_turns=5)
+
                 # Hybrid Dense (pgvector) + Sparse (BM25) Retrieval via Reciprocal Rank Fusion
                 retrieved_docs = hybrid_retrieve(
-                    query=enhanced_query,
+                    query=queries["retrieval_query"],
                     user_id=user.id,
                     selected_docs=selected_docs,
                     client=supabase
                 )
-                
+
                 # Cross-Encoder Reranking
                 reranked_docs = rerank_documents(
-                    query=enhanced_query,
+                    query=queries["reranker_query"],
                     retrieved_docs=retrieved_docs,
                     top_k=5
                 )
-                
-                # LLM Generation via Groq LLaMA 3.1
+
+                # LLM Generation
                 completion, sources = generate_answer(
-                    query=enhanced_query,
+                    query=queries["answer_query"],
                     retrieved_docs=reranked_docs
                 )
                 

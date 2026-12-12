@@ -1,9 +1,53 @@
+from concurrent.futures import ThreadPoolExecutor
 from supabase import create_client, Client
 from dotenv import load_dotenv
+import hashlib
 import os
+import re
+import threading
 from rank_bm25 import BM25Okapi
 
 load_dotenv()
+
+_FOLLOWUP_PATTERN = re.compile(
+    r"\b(it|its|they|them|their|theirs|this|that|these|those|above|same|former|latter)\b",
+    re.IGNORECASE,
+)
+
+
+def prepare_query_representations(raw_query: str, recent_history: list = None, max_turns: int = 5) -> dict:
+    """
+    Separate concise retrieval/reranker query from multi-turn answer context.
+    Avoids bloating embeddings and cross-encoder inputs with full assistant responses,
+    while preserving context for short or pronoun-based follow-up questions.
+    """
+    clean_query = (raw_query or "").strip()
+    history = (recent_history or [])[-max_turns:]
+
+    retrieval_query = clean_query
+    if history:
+        last_question = (history[-1].get("question") or "").strip()
+        is_short_followup = len(clean_query.split()) <= 4
+        if last_question and (_FOLLOWUP_PATTERN.search(clean_query) or is_short_followup):
+            retrieval_query = f"{last_question} {clean_query}"
+
+    if history:
+        conversation_context = "".join(
+            f"\nUser: {item.get('question', '')}\nAssistant: {item.get('answer', '')}\n"
+            for item in history
+        )
+        answer_query = (
+            f"Previous Conversation:\n{conversation_context}\nCurrent Question:\n{clean_query}"
+        )
+    else:
+        answer_query = clean_query
+
+    return {
+        "raw_query": clean_query,
+        "retrieval_query": retrieval_query,
+        "reranker_query": retrieval_query,
+        "answer_query": answer_query,
+    }
 
 def get_config_var(key: str, default: str = None) -> str:
     val = os.getenv(key)
@@ -38,10 +82,16 @@ def get_supabase_client(client: Client = None) -> Client:
 bm25_index = None
 bm25_documents = []
 bm25_metadatas = []
+_bm25_cache = {}
+_bm25_lock = threading.Lock()
+_HYBRID_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+DEFAULT_MAX_CANDIDATES = int(os.getenv("HYBRID_MAX_CANDIDATES", 8))
+
 
 def build_bm25_index(user_id=None, client: Client = None):
     """
     Fetches all chunks uploaded by the user to build/rebuild the BM25 index in memory.
+    Stores per-user index entries so multi-tenant requests do not overwrite each other.
     """
     c = get_supabase_client(client)
     global bm25_index
@@ -49,9 +99,10 @@ def build_bm25_index(user_id=None, client: Client = None):
     global bm25_metadatas
 
     if not user_id:
-        bm25_index = None
-        bm25_documents = []
-        bm25_metadatas = []
+        with _bm25_lock:
+            bm25_index = None
+            bm25_documents = []
+            bm25_metadatas = []
         return
 
     # Fetch all chunks from Supabase for this user
@@ -65,24 +116,35 @@ def build_bm25_index(user_id=None, client: Client = None):
         data = []
 
     if not data:
-        bm25_index = None
-        bm25_documents = []
-        bm25_metadatas = []
+        with _bm25_lock:
+            _bm25_cache.pop(user_id, None)
+            bm25_index = None
+            bm25_documents = []
+            bm25_metadatas = []
         return
 
-    bm25_documents = [item["content"] for item in data if item.get("content")]
-    bm25_metadatas = [item.get("metadata", {}) for item in data if item.get("content")]
-
-    tokenized_docs = [
-        doc.split()
-        for doc in bm25_documents
-    ]
+    docs = [item["content"] for item in data if item.get("content")]
+    metas = [item.get("metadata", {}) for item in data if item.get("content")]
+    tokenized_docs = [doc.split() for doc in docs]
 
     if len(tokenized_docs) == 0:
-        bm25_index = None
+        with _bm25_lock:
+            _bm25_cache.pop(user_id, None)
+            bm25_index = None
+            bm25_documents = []
+            bm25_metadatas = []
         return
 
-    bm25_index = BM25Okapi(tokenized_docs)
+    index = BM25Okapi(tokenized_docs)
+    with _bm25_lock:
+        _bm25_cache[user_id] = {
+            "index": index,
+            "documents": docs,
+            "metadatas": metas,
+        }
+        bm25_index = index
+        bm25_documents = docs
+        bm25_metadatas = metas
 
 def retrieve(query, user_id=None, top_k=5, selected_docs=None, client: Client = None):
     """
@@ -127,13 +189,21 @@ def retrieve(query, user_id=None, top_k=5, selected_docs=None, client: Client = 
 def bm25_search(
     query,
     top_k=5,
-    selected_docs=None
+    selected_docs=None,
+    user_id=None,
 ):
-    global bm25_index
-    global bm25_documents
-    global bm25_metadatas
+    with _bm25_lock:
+        entry = _bm25_cache.get(user_id) if user_id else None
+        if entry is not None:
+            idx_obj = entry["index"]
+            docs_list = entry["documents"]
+            metas_list = entry["metadatas"]
+        else:
+            idx_obj = bm25_index
+            docs_list = bm25_documents
+            metas_list = bm25_metadatas
 
-    if bm25_index is None or not bm25_documents:
+    if idx_obj is None or not docs_list:
         return {
             "documents": [[]],
             "metadatas": [[]]
@@ -146,7 +216,7 @@ def bm25_search(
             "metadatas": [[]]
         }
 
-    scores = bm25_index.get_scores(
+    scores = idx_obj.get_scores(
         tokenized_query
     )
 
@@ -160,14 +230,14 @@ def bm25_search(
     retrieved_meta = []
 
     for idx in ranked_indices:
-        metadata = bm25_metadatas[idx] if idx < len(bm25_metadatas) else {}
+        metadata = metas_list[idx] if idx < len(metas_list) else {}
 
         source = metadata.get("source", "")
         if selected_docs is not None and source not in selected_docs:
             continue
 
         retrieved_docs.append(
-            bm25_documents[idx]
+            docs_list[idx]
         )
 
         retrieved_meta.append(
@@ -182,6 +252,16 @@ def bm25_search(
         "metadatas": [retrieved_meta]
     }
 
+def _rrf_dedup_key(doc: str, meta: dict) -> tuple:
+    """Collision-free chunk deduplication key using full content SHA-256."""
+    digest = hashlib.sha256((doc or "").encode("utf-8")).hexdigest()
+    return (
+        digest,
+        meta.get("page", 1),
+        meta.get("source", "unknown"),
+    )
+
+
 def reciprocal_rank_fusion(
     dense_docs,
     dense_meta,
@@ -195,49 +275,16 @@ def reciprocal_rank_fusion(
     """
     scores = {}
 
-    # Dense results
-    for rank, (doc, meta) in enumerate(
-        zip(dense_docs, dense_meta),
-        start=1
-    ):
-        key = (
-            doc[:100],
-            meta.get("page", 1),
-            meta.get("source", "unknown")
-        )
-
-        if key not in scores:
-            scores[key] = {
-                "score": 0.0,
-                "doc": doc,
-                "meta": meta
-            }
-
-        scores[key]["score"] += (
-            1.0 / (k + rank)
-        )
-
-    # BM25 results
-    for rank, (doc, meta) in enumerate(
-        zip(bm25_docs, bm25_meta),
-        start=1
-    ):
-        key = (
-            doc[:100],
-            meta.get("page", 1),
-            meta.get("source", "unknown")
-        )
-
-        if key not in scores:
-            scores[key] = {
-                "score": 0.0,
-                "doc": doc,
-                "meta": meta
-            }
-
-        scores[key]["score"] += (
-            1.0 / (k + rank)
-        )
+    for docs_batch, metas_batch in ((dense_docs, dense_meta), (bm25_docs, bm25_meta)):
+        for rank, (doc, meta) in enumerate(zip(docs_batch, metas_batch), start=1):
+            key = _rrf_dedup_key(doc, meta)
+            if key not in scores:
+                scores[key] = {
+                    "score": 0.0,
+                    "doc": doc,
+                    "meta": meta
+                }
+            scores[key]["score"] += 1.0 / (k + rank)
 
     ranked = sorted(
         scores.values(),
@@ -253,36 +300,44 @@ def hybrid_retrieve(
     top_k_dense=8,
     top_k_bm25=5,
     selected_docs=None,
-    client: Client = None
+    client: Client = None,
+    max_candidates=DEFAULT_MAX_CANDIDATES,
 ):
     """
-    Executes hybrid retrieval by combining dense semantic search (pgvector)
-    and lexical search (BM25) via Reciprocal Rank Fusion (RRF).
+    Executes hybrid retrieval concurrently by combining dense semantic search (pgvector)
+    and user-scoped lexical search (BM25) via Reciprocal Rank Fusion (RRF).
     """
     c = get_supabase_client(client)
-    dense_results = retrieve(
+
+    def _run_bm25():
+        if not user_id:
+            return {"documents": [[]], "metadatas": [[]]}
+        with _bm25_lock:
+            has_user_index = user_id in _bm25_cache
+        if not has_user_index:
+            build_bm25_index(user_id, client=c)
+        return bm25_search(
+            query,
+            top_k=top_k_bm25,
+            selected_docs=selected_docs,
+            user_id=user_id,
+        )
+
+    dense_future = _HYBRID_EXECUTOR.submit(
+        retrieve,
         query,
         user_id=user_id,
         top_k=top_k_dense,
         selected_docs=selected_docs,
-        client=c
+        client=c,
     )
+    bm25_future = _HYBRID_EXECUTOR.submit(_run_bm25)
 
-    global bm25_index
-    if bm25_index is None and user_id:
-        build_bm25_index(user_id, client=c)
-
-    if bm25_index is None:
-        return dense_results
-
+    dense_results = dense_future.result()
     try:
-        bm25_results = bm25_search(
-            query,
-            top_k=top_k_bm25,
-            selected_docs=selected_docs
-        )
+        bm25_results = bm25_future.result()
     except Exception:
-        return dense_results
+        bm25_results = {"documents": [[]], "metadatas": [[]]}
 
     dense_doc_list = dense_results.get("documents", [[]])[0]
     dense_meta_list = dense_results.get("metadatas", [[]])[0]
@@ -299,15 +354,11 @@ def hybrid_retrieve(
         bm25_meta_list
     )
 
-    combined_docs = [
-        item["doc"]
-        for item in fused_results
-    ]
+    if max_candidates is not None and max_candidates > 0:
+        fused_results = fused_results[:max_candidates]
 
-    combined_meta = [
-        item["meta"]
-        for item in fused_results
-    ]
+    combined_docs = [item["doc"] for item in fused_results]
+    combined_meta = [item["meta"] for item in fused_results]
 
     return {
         "documents": [combined_docs],

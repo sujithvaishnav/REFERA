@@ -7,6 +7,7 @@ logger = logging.getLogger(__name__)
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", 3600))  # 1 hour
+REDIS_CONNECT_TIMEOUT = float(os.getenv("REDIS_CONNECT_TIMEOUT", 0.2))
 
 _client = None
 _redis_available = True
@@ -35,8 +36,8 @@ def get_client():
         try:
             _client = redis.from_url(
                 REDIS_URL,
-                socket_connect_timeout=1,
-                socket_timeout=1,
+                socket_connect_timeout=REDIS_CONNECT_TIMEOUT,
+                socket_timeout=REDIS_CONNECT_TIMEOUT,
                 decode_responses=True,
             )
             _client.ping()
@@ -48,22 +49,24 @@ def get_client():
     return _client
 
 
-def make_answer_cache_key(query, selected_docs, recent_history):
+def make_answer_cache_key(query, selected_docs, recent_history, user_id=None):
     """
     Cache key composition:
+    - optional user_id for tenant isolation
     - raw query text (normalized)
     - selected_docs, order-independent
     - a hash of the last few conversation turns, so a cached answer is only
       reused when the conversational context that shaped it is unchanged
     """
     normalized_query = query.strip().lower()
+    user_part = str(user_id) if user_id else "anon"
 
     docs_part = ",".join(sorted(selected_docs)) if selected_docs else "all"
 
     history_repr = json.dumps(recent_history, sort_keys=True)
     history_hash = hashlib.sha256(history_repr.encode("utf-8")).hexdigest()[:16]
 
-    raw_key = f"{normalized_query}|{docs_part}|{history_hash}"
+    raw_key = f"{user_part}|{normalized_query}|{docs_part}|{history_hash}"
     digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
     return f"refera:answer:{digest}"

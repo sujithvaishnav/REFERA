@@ -1,0 +1,11 @@
+question,candidates,retrieval_s,rerank_s,llm_ttft_s,llm_gen_s,e2e_ttft_s,e2e_s,retrieval_hit,semantic_sim,keyword_match,query_embed_s,dense_s,bm25_s
+How many total credits are required for B.Tech a,12,0.0645,2.2616,1.1237,1.3369,3.4498,3.663,1,0.869,1.0,0.062,0.0007,0.0018
+What is the credit distribution across categorie,11,0.0543,1.8134,0.3586,0.8947,2.2263,2.7624,1,0.715,1.0,0.0507,0.0015,0.0019
+What courses are taught in Semester 1 of B.Tech ,11,0.0559,2.0727,0.1991,0.7235,2.3278,2.8522,1,0.601,1.0,0.0532,0.0006,0.0021
+Which courses are included in Semester 2 and wha,12,0.0582,3.152,0.1868,0.5807,3.397,3.7908,1,0.749,1.0,0.055,0.0006,0.0025
+What are the Program Core courses in Semester 3?,11,0.082,2.1003,0.2239,0.6386,2.4061,2.8209,1,0.685,1.0,0.0796,0.0008,0.0015
+What courses are offered in Semester 4 and how m,11,0.0654,1.8045,7.448,7.83,9.3178,9.6999,1,0.844,1.0,0.0628,0.0006,0.0019
+What are the Program Core courses in Semester 5?,11,0.0514,1.538,9.2964,9.4892,10.8858,11.0787,1,0.813,1.0,0.0496,0.0006,0.0011
+What Program Electives are listed in the B.Tech ,11,0.0739,1.5103,0.2226,1.0599,1.8068,2.6441,1,0.715,1.0,0.0713,0.0006,0.0019
+What topics are covered in the Machine Learning ,11,0.0522,1.4901,14.3432,15.1457,15.8854,16.688,1,0.748,1.0,0.0499,0.0004,0.0018
+What are the main topics in the Reinforcement Le,12,0.047,1.7313,21.4363,21.8623,23.2145,23.6405,1,0.559,0.25,0.045,0.0006,0.0014
